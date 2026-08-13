@@ -1,0 +1,5 @@
+- rule: CyberShield benign lab file probe
+  desc: Observe safe demonstration activity in the victim container
+  condition: container and open_read and fd.name startswith /tmp/cybershield-demo
+  output: "Cyber Shield X safe lab test (user=%user.name command=%proc.cmdline file=%fd.name)"
+  priority: NOTICE

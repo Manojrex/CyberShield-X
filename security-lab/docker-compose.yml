@@ -1,0 +1,11 @@
+services:
+  victim:
+    image: alpine:3.20
+    command: ["sh","-c","while true; do sleep 3600; done"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+  simulator:
+    image: alpine:3.20
+    profiles: ["simulation"]
+    command: ["sh","-c","echo 'Benign simulation placeholder; no external targets.'"]

@@ -1,0 +1,6 @@
+import {ResponsiveContainer,LineChart,Line,AreaChart,Area,CartesianGrid,Tooltip} from 'recharts';
+import type {TelemetryPoint} from '../types';
+
+export function TelemetryChart({title,points,dataKey,color,area=false}:{title:string;points:TelemetryPoint[];dataKey:keyof TelemetryPoint;color:string;area?:boolean}){
+  return <section className="panel chart"><div className="panel-title">{title}<span>LIVE</span></div><div className="chart-box"><ResponsiveContainer width="100%" height="100%">{area?<AreaChart data={points}><defs><linearGradient id={'fill-'+String(dataKey)} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={color} stopOpacity={.35}/><stop offset="100%" stopColor={color} stopOpacity={0}/></linearGradient></defs><CartesianGrid stroke="var(--border)" vertical={false}/><Tooltip contentStyle={{background:'var(--surface)',border:'1px solid var(--border)',fontSize:11}}/><Area type="monotone" dataKey={dataKey} stroke={color} fill={'url(#fill-'+String(dataKey)+')'} strokeWidth={2}/></AreaChart>:<LineChart data={points}><CartesianGrid stroke="var(--border)" vertical={false}/><Tooltip contentStyle={{background:'var(--surface)',border:'1px solid var(--border)',fontSize:11}}/><Line type="monotone" dataKey={dataKey} stroke={color} dot={false} strokeWidth={2}/></LineChart>}</ResponsiveContainer></div></section>
+}
