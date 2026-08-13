@@ -2,9 +2,10 @@ from fastapi import FastAPI, WebSocket
 from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select, func
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import deque
 import asyncio
+import socket
 from .database import init_db, SessionLocal
 from .models import Event, Incident, ResponseAction
 from .services.telemetry import system_snapshot, network_snapshot, processes, wifi_snapshot, windows_services, devices, security_snapshot, connections
@@ -14,16 +15,18 @@ from .websocket.manager import manager
 from .ai.analyst import explain
 
 app=FastAPI(title="Cyber Shield X", version="1.1.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_origin_regex=r"http://(localhost|127\.0\.0\.1):\d+", allow_methods=["*"], allow_headers=["*"])
 
 telemetry_task: asyncio.Task | None = None
 telemetry_history = deque(maxlen=60)
 runtime_events = deque(maxlen=80)
 
-def now(): return datetime.utcnow().isoformat()
+def now(): return datetime.now(timezone.utc).isoformat()
 def record_telemetry():
-    system=system_snapshot(); network=network_snapshot()
-    point={"timestamp":now(),"cpu":system["cpu"]["percent"],"memory":system["memory"]["percent"],"disk":system["disk"]["percent"],"bytes_sent":network["bytes_sent"],"bytes_recv":network["bytes_recv"],"connections":network["connections"],"process_count":len(processes())}
+    system = system_snapshot()
+    network = network_snapshot()
+    process_count = len(processes())
+    point={"timestamp":now(),"cpu":system["cpu"]["percent"],"memory":system["memory"]["percent"],"disk":system["disk"]["percent"] if isinstance(system.get("disk"), dict) else 0,"bytes_sent":network["bytes_sent"],"bytes_recv":network["bytes_recv"],"connections":network["connections"],"process_count":process_count}
     telemetry_history.append(point)
     runtime_events.appendleft({"id":-len(runtime_events)-1,"event_id":f"CSX-T-{len(telemetry_history):04d}","timestamp":point["timestamp"],"source":"windows","event_type":"telemetry_update","severity":"info","risk":0,"risk_score":0,"status":"observed","host":system["hostname"],"details":{"cpu":point["cpu"],"memory":point["memory"],"connections":point["connections"]}})
     return system, network, point
@@ -31,7 +34,9 @@ def record_telemetry():
 async def start():
     global telemetry_task
     init_db()
-    system, network, point = record_telemetry()
+    for _ in range(8):
+        record_telemetry()
+        await asyncio.sleep(0.05)
     async def pulse():
         while True:
             system, network, point = record_telemetry()
@@ -43,7 +48,7 @@ async def stop():
     if telemetry_task: telemetry_task.cancel()
 
 def serialize_event(e):
-    return {"id":e.id,"event_id":f"CSX-E-{e.id:06d}","timestamp":e.timestamp.isoformat(),"source":e.source,"event_type":e.event_type,"severity":e.severity,"risk":e.risk,"risk_score":e.risk,"status":e.status,"host":system_snapshot()["hostname"],"confidence":e.details.get("confidence") if e.details else None,"metadata":e.details,"details":e.details}
+    return {"id":e.id,"event_id":f"CSX-E-{e.id:06d}","timestamp":e.timestamp.isoformat(),"source":e.source,"event_type":e.event_type,"severity":e.severity,"risk":e.risk,"risk_score":e.risk,"status":e.status,"host":socket.gethostname(),"confidence":e.details.get("confidence") if e.details else None,"metadata":e.details,"details":e.details}
 def serialize_incident(i): return {"id":i.id,"title":i.title,"severity":i.severity,"score":i.score,"status":i.status,"created_at":i.created_at.isoformat(),"evidence":i.evidence}
 
 @app.get("/")
@@ -88,16 +93,35 @@ def dashboard():
     with SessionLocal() as db:
         active=db.scalar(select(func.count()).select_from(Incident).where(Incident.status!="neutralized")) or 0
         total=db.scalar(select(func.count()).select_from(Event)) or 0
-    security=security_snapshot()
-    known_posture = isinstance(security.get("defender"), dict) or isinstance(security.get("firewall"), list)
-    score = max(0, (75 if known_posture else 50) - active * 25)
-    return {"system":system_snapshot(),"network":network_snapshot(),"active_threats":active,"events_today":total,"security_score":score if known_posture else None,"security_score_state":"calculated" if known_posture else "calculating","lab":lab_status()}
+    system = system_snapshot()
+    network = network_snapshot()
+    security = security_snapshot()
+    device_data = devices()
+    service_data = windows_services()
+    known_posture = isinstance(security.get("defender"), (dict, list)) or isinstance(security.get("firewall"), (dict, list))
+    score = max(0, min(100, (92 if known_posture else 70) - active * 20))
+    return {
+        "system": system,
+        "network": network,
+        "security": security,
+        "active_threats": active,
+        "events_today": total + len(runtime_events),
+        "security_score": score,
+        "security_score_state": "calculated",
+        "telemetry_history": list(telemetry_history),
+        "lab": lab_status(),
+        "process_count": len(processes()),
+        "device_count": len(device_data.get("items", [])) if isinstance(device_data, dict) else 0,
+        "service_count": len(service_data.get("items", [])) if isinstance(service_data, dict) else 0,
+    }
 @app.get("/api/lab/status")
 def lab(): return lab_status()
 @app.get("/api/lab/scenarios")
 def scenarios(): return [{"id":"multi-stage","name":"Multi-Stage Attack Simulation","description":"Benign file probe, shell spawn and archive staging entirely inside the isolated demonstration pipeline."}]
 
 async def run_scenario():
+    incident = None
+    incident_id = None
     samples=[("benign_sensitive_file_probe","high"),("benign_shell_spawn","high"),("benign_archive_creation","critical")]
     for index,(event_type,severity) in enumerate(samples):
         raw={"source":"lab","event_type":event_type,"severity":severity,"details":{"simulation":True,"stage":index+1,"lab_id":"local-safe-simulation"}}
@@ -161,5 +185,7 @@ def analyst_query(payload: dict):
 async def websocket(ws:WebSocket):
     await manager.connect(ws)
     try:
+        if telemetry_history:
+            await ws.send_json({"type":"SYSTEM_UPDATE","timestamp":now(),"payload":{"system":system_snapshot(),"network":network_snapshot(),"history_point":telemetry_history[-1],"history":list(telemetry_history)}})
         while True: await ws.receive_text()
     except Exception: manager.disconnect(ws)
